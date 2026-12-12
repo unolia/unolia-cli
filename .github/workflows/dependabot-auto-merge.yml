@@ -1,34 +1,60 @@
-name: Dependabot auto-merge
+name: Dependabot merge after CI
 
-# Auto-merges Dependabot PATCH update PRs once required CI checks pass.
-# Minor/major PRs are left open for manual review. Uses pull_request_target
-# so it runs with a write token on Dependabot PRs; it never checks out the
-# PR's code, so untrusted code is never executed.
+# List every PR workflow so the last one to finish can trigger the merge.
 on:
-  pull_request_target:
-    types:
-      - opened
-      - synchronize
-      - reopened
+  workflow_run:
+    workflows: ["Linting", "Tests"]
+    types: [completed]
+    branches: ['dependabot/**']
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
-  auto-merge:
-    if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+  verify:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      actions: read
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
     steps:
-      - name: Fetch Dependabot metadata
-        id: meta
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Enable auto-merge for patch updates
-        if: ${{ steps.meta.outputs.update-type == 'version-update:semver-patch' }}
-        run: gh pr merge --squash --auto "$PR_URL"
+      - name: Require a single bot PR to main and successful runs of every CI workflow
+        id: gate
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EXPECTED: '["Linting", "Tests"]'
+        run: |
+          set -euo pipefail
+          prs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
+            -f head="$GITHUB_REPOSITORY_OWNER:$HEAD_BRANCH" -F per_page=2)
+          jq -e 'length == 1 and (.[0] | .base.ref == "main" and .draft == false and
+            .user.login == "dependabot[bot]" and .head.sha == env.HEAD_SHA and
+            .head.repo.full_name == env.GITHUB_REPOSITORY)' <<<"$prs" >/dev/null || exit 0
+          runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" \
+            -f event=pull_request -f head_sha="$HEAD_SHA" -F per_page=100)
+          jq -e --argjson expected "$EXPECTED" '
+            .total_count == (.workflow_runs | length) and
+            ([.workflow_runs[] | select(.head_sha == env.HEAD_SHA and
+              .head_branch == env.HEAD_BRANCH and .conclusion == "success") | .name] as $ok |
+              ($expected - $ok | length) == 0)' <<<"$runs" >/dev/null || exit 0
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: verify
+    if: needs.verify.outputs.ready == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    uses: SRWieZ/.github/.github/workflows/dependabot-merge-after-ci.yml@30060da53990f4e91b635020f266c57bdb7dee94
+    with:
+      merge-method: squash
+      allow-minor: true
